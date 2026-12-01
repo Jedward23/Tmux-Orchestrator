@@ -205,6 +205,101 @@ class TmuxIntegrationTests(TemporaryDatabaseTestCase):
             rc = orchestrator.cmd_health(None)
         self.assertEqual(0, rc, output.getvalue())
         self.assertIn("window: QA space", output.getvalue())
+    def test_registered_agent_survives_rename_and_records_real_ack(self):
+        self.tmux("send-keys", "-t", "test:0", "-l", "cat")
+        self.tmux("send-keys", "-t", "test:0", "Enter")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            command = self.tmux(
+                "display-message", "-p", "-t", "test:0", "#{pane_current_command}"
+            ).stdout.strip()
+            if command == "cat":
+                break
+            time.sleep(0.05)
+        self.assertEqual("cat", command)
+        registered = orchestrator.cmd_register_agent(argparse.Namespace(
+            target="test:0", name="integration-agent", role="developer",
+            project="integration", kind="agent",
+        ))
+        self.assertEqual(0, registered)
+        conn = orchestrator.get_db()
+        try:
+            agent = conn.execute("SELECT * FROM agents").fetchone()
+            agent_id = agent["id"]
+            pane_id = agent["pane_id"]
+        finally:
+            conn.close()
+
+        self.tmux("rename-session", "-t", "test", "renamed")
+        self.assertEqual(0, orchestrator.cmd_sync_agents(argparse.Namespace(agent=agent_id)))
+        old_output = "2000-01-01T00:00:00+00:00"
+        conn = orchestrator.get_db()
+        try:
+            conn.execute(
+                "UPDATE agents SET last_observed_output_at = ? WHERE id = ?",
+                (old_output, agent_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        conn = orchestrator.get_db()
+        try:
+            result = orchestrator.send_message(
+                conn, agent_id, "message after rename", max_attempts=1
+            )
+            self.assertTrue(result.verified, result.error)
+            message = conn.execute("SELECT * FROM messages").fetchone()
+            self.assertEqual(agent_id, message["agent_id"])
+            self.assertTrue(message["target"].startswith("renamed:"), message["target"])
+        finally:
+            conn.close()
+        self.assertEqual(0, orchestrator.cmd_sync_agents(argparse.Namespace(agent=agent_id)))
+        conn = orchestrator.get_db()
+        try:
+            observed = conn.execute(
+                "SELECT last_observed_output_at FROM agents WHERE id = ?", (agent_id,)
+            ).fetchone()[0]
+            self.assertEqual(old_output, observed, self.tmux("capture-pane", "-t", pane_id, "-p", "-J").stdout)
+        finally:
+            conn.close()
+
+        created = orchestrator.cmd_create_task(argparse.Namespace(
+            title="Verify ACK", spec="Observe a real pane", accept="Standalone ACK is stored",
+            project="integration", agent=agent_id, depends_on=[], send=True,
+        ))
+        self.assertEqual(0, created)
+        self.assertEqual(0, orchestrator.cmd_sync_agents(argparse.Namespace(agent=agent_id)))
+        conn = orchestrator.get_db()
+        try:
+            self.assertEqual("assigned", conn.execute(
+                "SELECT status FROM tasks WHERE id = 1"
+            ).fetchone()[0])
+            self.assertEqual(1, conn.execute(
+                "SELECT task_id FROM messages WHERE task_id = 1 ORDER BY id DESC LIMIT 1"
+            ).fetchone()[0])
+            self.assertEqual(old_output, conn.execute(
+                "SELECT last_observed_output_at FROM agents WHERE id = ?", (agent_id,)
+            ).fetchone()[0])
+        finally:
+            conn.close()
+        self.tmux("send-keys", "-t", pane_id, "C-c")
+        time.sleep(0.1)
+        self.tmux("send-keys", "-t", pane_id, "-l", "printf '\\nACK task-1\\n'")
+        self.tmux("send-keys", "-t", pane_id, "Enter")
+        deadline = time.monotonic() + 3
+        acknowledged = False
+        while time.monotonic() < deadline and not acknowledged:
+            self.assertEqual(0, orchestrator.cmd_sync_agents(argparse.Namespace(agent=agent_id)))
+            conn = orchestrator.get_db()
+            try:
+                acknowledged = conn.execute(
+                    "SELECT status FROM tasks WHERE id = 1"
+                ).fetchone()[0] == "ack"
+            finally:
+                conn.close()
+            if not acknowledged:
+                time.sleep(0.1)
+        self.assertTrue(acknowledged)
 
 
 if __name__ == "__main__":

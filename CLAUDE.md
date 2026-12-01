@@ -42,6 +42,19 @@ Inside tmux, an omitted target resolves to the current window via `TMUX_PANE`; o
 
 Schedule statuses are `pending`, `firing`, `fired`, `failed`, and `cancelled`. Delivery has up to three fire rounds, with 30-second then 2-minute backoff only for failures before tmux accepts input. An uncertain result after `Enter` becomes `failed` for diagnosis rather than being resent automatically. A failed delivery records no heartbeat. Use `cancel <id>` to acknowledge a terminal failed schedule and clear its health alert. Use specific, actionable notes ("Review auth implementation, assign next task"), not vague "check progress".
 
+### Agent and task registry
+```bash
+python3 orchestrator.py register-agent session:0 --role developer --project my-app
+python3 orchestrator.py list-agents
+python3 orchestrator.py sync-agents [agent_id]
+python3 orchestrator.py create-task "Title" --spec "..." --accept "..." --agent agent_id --send
+python3 orchestrator.py assign-task task-1 agent_id --handoff "..." --send
+python3 orchestrator.py set-task-status task-1 in-progress
+python3 orchestrator.py list-tasks [--all] [--agent agent_id]
+python3 orchestrator.py show-task task-1
+```
+Registration stores stable `pane_id`/`window_id`; use the printed `agent_id` for messaging, scheduling, and task operations. Sync refreshes renamed targets and adopts a replacement pane only when the stable window has a single pane not owned by another registered agent; a missing registered agent never falls back to a similar name. The normal task flow is `new -> assigned -> ack -> in-progress -> review -> done`, with `failed` and review rework handled as described in the playbook. ACK only with exact standalone `ACK task-N`. Dependencies must be `done` before assignment, and changing agents requires `--handoff`. Delivery verification is not an ACK. See [Agent and Task Registry](docs/playbook.md#agent-and-task-registry) for selectors, liveness timestamps, transitions, deliveries, and events.
+
 ### Health & diagnostics
 ```bash
 python3 orchestrator.py snapshot   # compact text snapshot of all sessions/windows
@@ -139,7 +152,7 @@ PMs must enforce git discipline: remind engineers to commit every 30 minutes, ve
 
 1. **No Chit-Chat**: All messages work-related
 2. **Use Templates**: Reduces ambiguity
-3. **Acknowledge Receipt**: Simple "ACK" for tasks
+3. **Acknowledge Receipt**: Reply with exact standalone `ACK task-N` for the assigned task
 4. **Escalate Quickly**: Don't stay blocked >10 min
 5. **One Topic Per Message**: Keep focused
 
@@ -166,3 +179,4 @@ PMs must enforce git discipline: remind engineers to commit every 30 minutes, ve
 | Tmux command misbehaved, debugging | Critical Lessons Learned |
 | Window creation, pre-command checks | Best Practices for Tmux Orchestration |
 | Briefings, coordination, status patterns | Messaging Patterns |
+| Register agents, assign/track tasks, ACKs, handoffs | Agent and Task Registry |

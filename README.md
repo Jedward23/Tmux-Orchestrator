@@ -218,6 +218,45 @@ We now use the `send-claude-message.sh` script for all agent communication:
 
 The script handles timing, literal input, and delivery verification automatically. Every message carries a short, visible, unique verification marker. A `verified` audit outcome means that marker was observed in the pane—not that Claude sent an ACK or completed the task. Audit outcomes are `verified`, `failed`, and `unverified`. Automatic retry is limited to failures before tmux accepts input; after `Enter`, an uncertain result is not resubmitted because the instruction may already be executing.
 
+### Persistent Agents and Tasks
+
+Register each agent once, then use its generated `agent_id` instead of a window name for messaging, scheduling, and assignments:
+
+```bash
+python3 orchestrator.py register-agent frontend:0 \
+  --name frontend-dev --role developer --project web
+python3 orchestrator.py list-agents
+
+# Replace this with the agent-... ID printed by register-agent/list-agents.
+AGENT_ID=agent-0123456789ab
+./send-claude-message.sh "$AGENT_ID" "Please review the current task."
+./schedule_with_note.sh 30 "Review task progress" "$AGENT_ID"
+```
+
+The registry stores stable tmux `pane_id` and `window_id` values. `sync-agents` follows session/window renames and refreshes the current textual target. If a pane was recreated, it can adopt the stable window's replacement only when that window has one pane and the pane is not registered to another agent. Ambiguous or missing stable IDs mark the agent `missing` and fail delivery; the registry never guesses from a window or session name.
+
+Create and deliver a task, then synchronize the agent to observe its acknowledgement:
+
+```bash
+python3 orchestrator.py create-task "Add login form" \
+  --spec "Add email/password login using the existing session API." \
+  --accept "Valid users can log in; invalid credentials show an error; tests pass." \
+  --project web --agent "$AGENT_ID" --send
+
+# After the agent prints exactly ACK task-1 on its own line:
+python3 orchestrator.py sync-agents "$AGENT_ID"
+python3 orchestrator.py set-task-status task-1 in-progress --branch feature/login
+python3 orchestrator.py set-task-status task-1 review --note "Ready for QA"
+python3 orchestrator.py set-task-status task-1 done --result "Login merged and tested"
+python3 orchestrator.py show-task task-1
+```
+
+Task IDs may be written as `1` or `task-1`. The normal flow is `new -> assigned -> ack -> in-progress -> review -> done`; `failed` is allowed from `ack`, `in-progress`, or `review`, and `review` can return to `in-progress`. A new task becomes `assigned` through `create-task --agent` or `assign-task`. Only a new, standalone `ACK task-N` from the assigned agent advances `assigned` to `ack`; quoted instructions, prose such as `ACK: task-1`, and another agent's ACK do not count. A verified `--send` delivery means only that the assignment input marker was observed.
+
+Add dependencies with repeatable `--depends-on task-N` options. Every dependency must exist and be `done` before the dependent task can be assigned; completion does not automatically dispatch waiting work. Reassigning to a different agent requires a non-empty `--handoff` summary. Use `list-tasks` for active work, `list-tasks --all --agent "$AGENT_ID"` for history, and `show-task task-N` for acceptance criteria, dependencies, assignment deliveries, and chronological events.
+
+`list-agents` distinguishes three timestamps: `last_outbound` is recorded outbound delivery activity (including a manual heartbeat), `last_output` is a change in captured pane output found by sync, and `last_ack` is a valid task ACK. Delivery rebaselines the observed pane so the orchestrator's own echoed input does not count as agent output. For registered `kind=agent` entries, only observed output and ACKs count as agent liveness evidence in health checks; a recent outbound message does not prove the agent is alive or working. See the [agent and task playbook](docs/playbook.md#agent-and-task-registry) for the full command reference and handoff examples.
+
 ### Scheduling Check-ins
 ```bash
 # Inside tmux, an omitted target resolves to the current window via TMUX_PANE
@@ -255,7 +294,7 @@ Never create a real schedule just to test startup. Hook installation appends ide
 
 ### Persistence Limits and Test Isolation
 
-Schedules and audit history are stored in the local SQLite database at `registry/orchestrator.db`. A sleeping or powered-off host cannot run jobs; missed work is handled by `recover` after restart. Detaching from tmux leaves the tmux server and its processes running, unlike host shutdown.
+Schedules, registered agents, tasks, deliveries/events, and audit history are stored in the local SQLite database at `registry/orchestrator.db`. A sleeping or powered-off host cannot run jobs; missed work is handled by `recover` after restart. Detaching from tmux leaves the tmux server and its processes running, unlike host shutdown.
 
 For isolated tests, set `TMUX_ORCHESTRATOR_DB` to a temporary database path and `TMUX_ORCHESTRATOR_TMUX_SOCKET` to an isolated tmux socket.
 
@@ -285,7 +324,7 @@ The orchestrator can share insights between projects:
 
 - `send-claude-message.sh` - Agent messaging with delivery verification
 - `schedule_with_note.sh` - Self-scheduling functionality
-- `orchestrator.py` - Reliability layer: persistent schedules, message audit, heartbeats, health checks (stdlib-only, SQLite)
+- `orchestrator.py` - Reliability layer: persistent schedules, agent/task registry, message audit, heartbeats, health checks (stdlib-only, SQLite)
 - `tmux_utils.py` - Tmux inspection utilities
 - `CLAUDE.md` - Agent behavior instructions (core protocol)
 - `docs/playbook.md` - Detailed recipes, loaded on demand

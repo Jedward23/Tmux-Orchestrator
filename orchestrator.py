@@ -10,7 +10,9 @@ is set. Tmux commands can be isolated with TMUX_ORCHESTRATOR_TMUX_SOCKET.
 """
 
 import argparse
+import hashlib
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -60,6 +62,65 @@ CREATE TABLE IF NOT EXISTS heartbeats (
   last_seen TEXT NOT NULL,
   source TEXT
 );
+CREATE TABLE IF NOT EXISTS agents (
+  id TEXT PRIMARY KEY,
+  pane_id TEXT NOT NULL UNIQUE,
+  window_id TEXT NOT NULL,
+  target TEXT NOT NULL,
+  window_target TEXT NOT NULL,
+  name TEXT,
+  role TEXT,
+  project TEXT,
+  kind TEXT NOT NULL DEFAULT 'agent',
+  process_command TEXT,
+  process_status TEXT NOT NULL DEFAULT 'unknown',
+  last_outbound_at TEXT,
+  last_observed_output_at TEXT,
+  last_ack_at TEXT,
+  output_hash TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  acceptance_criteria TEXT NOT NULL,
+  project TEXT,
+  agent_id TEXT,
+  status TEXT NOT NULL DEFAULT 'new',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  assigned_at TEXT,
+  ack_at TEXT,
+  completed_at TEXT,
+  branch TEXT,
+  worktree TEXT,
+  handoff_summary TEXT,
+  result_summary TEXT,
+  ack_baseline_count INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (agent_id) REFERENCES agents(id)
+);
+CREATE TABLE IF NOT EXISTS task_dependencies (
+  task_id INTEGER NOT NULL,
+  depends_on_id INTEGER NOT NULL,
+  PRIMARY KEY (task_id, depends_on_id),
+  FOREIGN KEY (task_id) REFERENCES tasks(id),
+  FOREIGN KEY (depends_on_id) REFERENCES tasks(id)
+);
+CREATE TABLE IF NOT EXISTS task_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  agent_id TEXT,
+  event_type TEXT NOT NULL,
+  from_status TEXT,
+  to_status TEXT,
+  note TEXT,
+  delivery_id TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (task_id) REFERENCES tasks(id),
+  FOREIGN KEY (agent_id) REFERENCES agents(id)
+);
 """
 
 SCHEDULE_COLUMNS = {
@@ -68,13 +129,16 @@ SCHEDULE_COLUMNS = {
     "claimed_at": "TEXT",
     "fire_attempts": "INTEGER NOT NULL DEFAULT 0",
     "last_error": "TEXT",
+    "agent_id": "TEXT",
 }
 MESSAGE_COLUMNS = {
     "delivery_id": "TEXT",
     "status": "TEXT",
     "error": "TEXT",
+    "agent_id": "TEXT",
+    "task_id": "INTEGER",
 }
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 HEARTBEAT_STALE_MINUTES = 45
 SHELL_COMMANDS = {"zsh", "bash", "sh", "fish"}
 TMUX_TIMEOUT_SECONDS = 5
@@ -84,6 +148,13 @@ CLAIM_LEASE_SECONDS = 300
 MAX_FIRE_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = {1: 30, 2: 120}
 FIELD_SEPARATOR = "\x1f"
+ACK_PATTERN = re.compile(r"^\s*ACK task-([1-9][0-9]*)\s*$", re.MULTILINE)
+TASK_STATUSES = ("new", "assigned", "ack", "in-progress", "review", "done", "failed")
+TASK_TRANSITIONS = {
+    "ack": {"in-progress", "failed"},
+    "in-progress": {"review", "failed"},
+    "review": {"in-progress", "done", "failed"},
+}
 DETACHED_WORKERS = {}
 
 
@@ -174,6 +245,17 @@ def run_migrations(conn: sqlite3.Connection) -> None:
                             )
             conn.execute("PRAGMA user_version = 1")
 
+        if version < 2:
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            for table, columns in (("schedules", SCHEDULE_COLUMNS), ("messages", MESSAGE_COLUMNS)):
+                existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for name, definition in columns.items():
+                    if name not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            conn.execute("PRAGMA user_version = 2")
+
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_schedules_status_due ON schedules(status, due_at)"
         )
@@ -182,6 +264,15 @@ def run_migrations(conn: sqlite3.Connection) -> None:
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_status_sent ON messages(status, sent_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agents_window ON agents(window_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_agent_status ON tasks(agent_id, status)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, id)"
         )
         conn.commit()
     except Exception:
@@ -195,6 +286,7 @@ def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=5)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     run_migrations(conn)
     return conn
@@ -249,6 +341,660 @@ def resolve_target(value: Optional[str]) -> Optional[str]:
     if result.returncode != 0:
         return None
     return result.stdout.strip() or None
+
+
+# --- stable agent identity ---------------------------------------------------
+
+
+def inspect_tmux_target(target: str) -> Optional[dict]:
+    """Resolve a target to stable tmux IDs and its current textual address."""
+    fields = (
+        "#{pane_id}",
+        "#{window_id}",
+        "#{session_name}:#{window_index}.#{pane_index}",
+        "#{session_name}:#{window_index}",
+        "#{window_name}",
+        "#{pane_current_command}",
+        "#{pane_dead}",
+        "#{window_activity}",
+        "#{pane_pid}",
+        "#{window_panes}",
+    )
+    result = tmux("display-message", "-p", "-t", target, FIELD_SEPARATOR.join(fields))
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    values = result.stdout.splitlines()[0].split(FIELD_SEPARATOR)
+    if len(values) != len(fields):
+        return None
+    keys = (
+        "pane_id", "window_id", "target", "window_target", "window_name",
+        "command", "dead", "activity", "pid", "pane_count",
+    )
+    return dict(zip(keys, values))
+
+
+def capture_agent_output(pane_id: str) -> Optional[str]:
+    result = tmux("capture-pane", "-t", pane_id, "-p", "-J", "-S", "-200")
+    return result.stdout if result.returncode == 0 else None
+
+
+def output_fingerprint(output: str, deliveries=()) -> str:
+    """Hash pane content without known orchestrator input echoes."""
+    canonical = output
+    for body, delivery_id in deliveries:
+        payload = re.compile(
+            re.escape(body) + r" \[orchestrator-delivery: "
+            + re.escape(delivery_id) + r"-[0-9]+\]"
+        )
+        canonical = payload.sub("", canonical)
+    return hashlib.sha256(normalize(canonical).encode("utf-8")).hexdigest()
+
+
+def agent_output_fingerprint(conn, agent_id: str, output: str) -> str:
+    deliveries = conn.execute(
+        "SELECT body, delivery_id FROM messages WHERE agent_id = ? AND delivery_id IS NOT NULL",
+        (agent_id,),
+    ).fetchall()
+    return output_fingerprint(output, deliveries)
+
+
+def agent_process_status(info: dict) -> str:
+    if info["dead"] == "1":
+        return "dead"
+    if info["command"] in SHELL_COMMANDS:
+        return "shell"
+    return "running"
+
+
+def find_agent(conn, selector: str) -> Optional[sqlite3.Row]:
+    """Find by agent ID, stable tmux ID, or an unambiguous textual target."""
+    rows = conn.execute(
+        """SELECT * FROM agents
+           WHERE id = ? OR pane_id = ? OR window_id = ? OR target = ? OR window_target = ?
+           ORDER BY updated_at DESC""",
+        (selector, selector, selector, selector, selector),
+    ).fetchall()
+    if len(rows) > 1:
+        raise ValueError(f"Agent selector '{selector}' is ambiguous; use an agent_id or pane_id")
+    return rows[0] if rows else None
+
+
+def ack_counts(output: str) -> dict:
+    counts = {}
+    for match in ACK_PATTERN.finditer(output):
+        task_id = int(match.group(1))
+        counts[task_id] = counts.get(task_id, 0) + 1
+    return counts
+
+
+def record_acknowledgements(conn, agent: sqlite3.Row, output: str) -> list:
+    """Apply only new, standalone ACK lines for this agent's assigned tasks."""
+    acknowledged = []
+    observed_at = iso(now())
+    for task_id, count in ack_counts(output).items():
+        task = conn.execute(
+            "SELECT * FROM tasks WHERE id = ? AND agent_id = ? AND status = 'assigned'",
+            (task_id, agent["id"]),
+        ).fetchone()
+        if not task or count <= task["ack_baseline_count"]:
+            continue
+        updated = conn.execute(
+            "UPDATE tasks SET status = 'ack', ack_at = ?, updated_at = ? WHERE id = ? AND status = 'assigned'",
+            (observed_at, observed_at, task_id),
+        )
+        if updated.rowcount != 1:
+            continue
+        conn.execute(
+            "UPDATE agents SET last_ack_at = ?, updated_at = ? WHERE id = ?",
+            (observed_at, observed_at, agent["id"]),
+        )
+        add_task_event(conn, task_id, agent["id"], "ack", "assigned", "ack", "Standalone ACK observed in pane")
+        acknowledged.append(task_id)
+    return acknowledged
+
+
+def sync_agent(conn, agent: sqlite3.Row) -> Tuple[Optional[dict], list, str]:
+    """Refresh stable addressing, process state, observed output, and ACKs."""
+    info = inspect_tmux_target(agent["pane_id"])
+    fallback_error = ""
+    if info is None:
+        info = inspect_tmux_target(agent["window_id"])
+        if info is not None and info["pane_count"] != "1":
+            info = None
+            fallback_error = "original pane is missing and its window has multiple panes"
+        if info is not None:
+            conflict = conn.execute(
+                "SELECT id FROM agents WHERE pane_id = ? AND id != ?",
+                (info["pane_id"], agent["id"]),
+            ).fetchone()
+            if conflict:
+                fallback_error = f"replacement pane belongs to {conflict['id']}"
+                info = None
+    if info is None:
+        conn.execute(
+            "UPDATE agents SET process_status = 'missing', updated_at = ? WHERE id = ?",
+            (iso(now()), agent["id"]),
+        )
+        return None, [], fallback_error or "pane and window no longer exist"
+
+    output = capture_agent_output(info["pane_id"])
+    fingerprint = agent_output_fingerprint(conn, agent["id"], output) if output is not None else None
+    observed_at = iso(now())
+    last_observed = agent["last_observed_output_at"]
+    if output is not None and agent["output_hash"] and fingerprint != agent["output_hash"]:
+        last_observed = observed_at
+
+    conn.execute(
+        """UPDATE agents SET pane_id = ?, window_id = ?, target = ?, window_target = ?,
+           process_command = ?, process_status = ?, last_observed_output_at = ?,
+           output_hash = COALESCE(?, output_hash), updated_at = ? WHERE id = ?""",
+        (
+            info["pane_id"], info["window_id"], info["target"], info["window_target"],
+            info["command"], agent_process_status(info), last_observed, fingerprint,
+            observed_at, agent["id"],
+        ),
+    )
+    acknowledged = record_acknowledgements(conn, agent, output) if output is not None else []
+    conn.execute(
+        "UPDATE schedules SET target = ? WHERE agent_id = ? AND status = 'pending'",
+        (info["target"], agent["id"]),
+    )
+    return info, acknowledged, ""
+
+
+def registered_destination(conn, selector: str) -> Tuple[str, Optional[str]]:
+    agent = find_agent(conn, selector)
+    if agent is None:
+        return selector, None
+    info, _acks, error = sync_agent(conn, agent)
+    conn.commit()  # never hold the registry write lock during delivery I/O
+    if info is None:
+        raise ValueError(f"Registered agent {agent['id']} is unavailable: {error}")
+    return info["target"], agent["id"]
+
+
+def cmd_register_agent(args) -> int:
+    if not args.target.strip():
+        print("Error: agent target must not be empty.", file=sys.stderr)
+        return 1
+    info = inspect_tmux_target(args.target)
+    if info is None:
+        print(f"Error: target '{args.target}' does not identify a tmux pane.", file=sys.stderr)
+        return 1
+
+    registration_output = capture_agent_output(info["pane_id"])
+    conn = get_db()
+    try:
+        existing = find_agent(conn, args.target)
+        if existing is None:
+            existing = find_agent(conn, info["pane_id"])
+        created = iso(now())
+        if existing is None:
+            agent_id = f"agent-{uuid.uuid4().hex[:12]}"
+            heartbeat_rows = conn.execute(
+                "SELECT last_seen FROM heartbeats WHERE target IN (?, ?)",
+                (info["target"], info["window_target"]),
+            ).fetchall()
+            last_outbound = max(
+                (parse_timestamp(row["last_seen"]) for row in heartbeat_rows), default=None
+            )
+            conn.execute(
+                """INSERT INTO agents (
+                   id, pane_id, window_id, target, window_target, name, role, project, kind,
+                   process_command, process_status, last_outbound_at, output_hash, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    agent_id, info["pane_id"], info["window_id"], info["target"], info["window_target"],
+                    args.name or info["window_name"], args.role, args.project, args.kind,
+                    info["command"], agent_process_status(info),
+                    iso(last_outbound) if last_outbound else None,
+                    output_fingerprint(registration_output) if registration_output is not None else None,
+                    created, created,
+                ),
+            )
+        else:
+            agent_id = existing["id"]
+            conn.execute(
+                """UPDATE agents SET pane_id = ?, window_id = ?, target = ?, window_target = ?,
+                   name = ?, role = COALESCE(?, role), project = COALESCE(?, project), kind = ?,
+                   process_command = ?, process_status = ?, updated_at = ? WHERE id = ?""",
+                (
+                    info["pane_id"], info["window_id"], info["target"], info["window_target"],
+                    args.name or existing["name"], args.role, args.project, args.kind,
+                    info["command"], agent_process_status(info), created, agent_id,
+                ),
+            )
+
+        conn.execute(
+            "UPDATE schedules SET agent_id = ? WHERE agent_id IS NULL AND target IN (?, ?)",
+            (agent_id, info["target"], info["window_target"]),
+        )
+        conn.execute(
+            "UPDATE messages SET agent_id = ? WHERE agent_id IS NULL AND target IN (?, ?)",
+            (agent_id, info["target"], info["window_target"]),
+        )
+        if registration_output is not None:
+            conn.execute(
+                "UPDATE agents SET output_hash = ? WHERE id = ?",
+                (agent_output_fingerprint(conn, agent_id, registration_output), agent_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    print(
+        f"Registered {agent_id}: target={info['target']} pane={info['pane_id']} "
+        f"window={info['window_id']} kind={args.kind}"
+    )
+    return 0
+
+
+def cmd_list_agents(_args) -> int:
+    conn = get_db()
+    try:
+        rows = conn.execute("SELECT * FROM agents ORDER BY created_at, id").fetchall()
+        if not rows:
+            print("No registered agents.")
+            return 0
+        for row in rows:
+            print(
+                f"{row['id']}  {row['target']:<22} pane={row['pane_id']} window={row['window_id']} "
+                f"kind={row['kind']} process={row['process_status']} ({row['process_command'] or 'unknown'})"
+            )
+            print(
+                f"  role={row['role'] or '-'} project={row['project'] or '-'} "
+                f"last_outbound={row['last_outbound_at'] or '-'} "
+                f"last_output={row['last_observed_output_at'] or '-'} last_ack={row['last_ack_at'] or '-'}"
+            )
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_sync_agents(args) -> int:
+    conn = get_db()
+    failures = 0
+    try:
+        if args.agent:
+            agent = find_agent(conn, args.agent)
+            rows = [agent] if agent else []
+            if not rows:
+                print(f"Error: unknown agent '{args.agent}'.", file=sys.stderr)
+                return 1
+        else:
+            rows = conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
+        for row in rows:
+            info, acknowledged, error = sync_agent(conn, row)
+            conn.commit()  # release the write lock before the next pane's tmux I/O
+            if info is None:
+                failures += 1
+                print(f"!! {row['id']}: {error}")
+                continue
+            print(
+                f"{row['id']} target={info['target']} process={agent_process_status(info)} "
+                f"command={info['command']}"
+            )
+            for task_id in acknowledged:
+                print(f"  ACK task-{task_id}")
+        conn.commit()
+        return 1 if failures else 0
+    finally:
+        conn.close()
+
+
+# --- task registry -----------------------------------------------------------
+
+
+def parse_task_id(value) -> int:
+    text = str(value)
+    if text.startswith("task-"):
+        text = text[5:]
+    try:
+        task_id = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("task ID must look like 42 or task-42")
+    if task_id <= 0:
+        raise argparse.ArgumentTypeError("task ID must be positive")
+    return task_id
+
+
+def add_task_event(
+    conn, task_id: int, agent_id: Optional[str], event_type: str,
+    from_status: Optional[str] = None, to_status: Optional[str] = None,
+    note: str = "", delivery_id: Optional[str] = None,
+) -> None:
+    conn.execute(
+        """INSERT INTO task_events
+           (task_id, agent_id, event_type, from_status, to_status, note, delivery_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (task_id, agent_id, event_type, from_status, to_status, note, delivery_id, iso(now())),
+    )
+
+
+def incomplete_dependencies(conn, task_id: int) -> list:
+    return conn.execute(
+        """SELECT d.depends_on_id, t.status FROM task_dependencies d
+           JOIN tasks t ON t.id = d.depends_on_id
+           WHERE d.task_id = ? AND t.status != 'done' ORDER BY d.depends_on_id""",
+        (task_id,),
+    ).fetchall()
+
+
+def task_ack_baseline(agent: sqlite3.Row, task_id: int) -> int:
+    output = capture_agent_output(agent["pane_id"])
+    return ack_counts(output).get(task_id, 0) if output is not None else 0
+
+
+def task_assignment_text(task: sqlite3.Row) -> str:
+    label = f"task-{task['id']}"
+    title = normalize(task["title"])
+    spec = normalize(task["spec"])
+    acceptance = normalize(task["acceptance_criteria"])
+    handoff = normalize(task["handoff_summary"]) if task["handoff_summary"] else ""
+    return (
+        f"{label}: {title}. Spec: {spec}. "
+        f"Acceptance criteria: {acceptance}. "
+        + (f"Handoff: {handoff}. " if handoff else "")
+        + f"When you accept this task, output exactly \"ACK {label}\" on its own line."
+    )
+
+
+def deliver_task_assignment(task_id: int) -> bool:
+    conn = get_db()
+    try:
+        task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        result = send_message(
+            conn, task["agent_id"], task_assignment_text(task),
+            task_id=task_id, agent_id=task["agent_id"],
+        )
+        add_task_event(
+            conn, task_id, task["agent_id"], "delivery", task["status"], task["status"],
+            result.error, result.delivery_id,
+        )
+        conn.commit()
+        if result.verified:
+            print(f"Task task-{task_id} assignment input observed; delivery={result.delivery_id}")
+            return True
+        print(
+            f"Error: task-{task_id} assignment was {result.status}: {result.error}",
+            file=sys.stderr,
+        )
+        return False
+    finally:
+        conn.close()
+
+
+def cmd_create_task(args) -> int:
+    if not all(value.strip() for value in (args.title, args.spec, args.accept)):
+        print("Error: title, --spec, and --accept must not be empty.", file=sys.stderr)
+        return 1
+    if args.send and not args.agent:
+        print("Error: --send requires --agent.", file=sys.stderr)
+        return 1
+
+    conn = get_db()
+    task_id = None
+    try:
+        agent = find_agent(conn, args.agent) if args.agent else None
+        if args.agent and agent is None:
+            print(f"Error: unknown registered agent '{args.agent}'.", file=sys.stderr)
+            return 1
+        dependencies = [parse_task_id(value) for value in args.depends_on]
+        if len(set(dependencies)) != len(dependencies):
+            print("Error: duplicate task dependency.", file=sys.stderr)
+            return 1
+        for dependency in dependencies:
+            if not conn.execute("SELECT 1 FROM tasks WHERE id = ?", (dependency,)).fetchone():
+                print(f"Error: dependency task-{dependency} does not exist.", file=sys.stderr)
+                return 1
+
+        created = iso(now())
+        status = "assigned" if agent else "new"
+        assignment_output = capture_agent_output(agent["pane_id"]) if agent else None
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            """INSERT INTO tasks
+               (title, spec, acceptance_criteria, project, agent_id, status,
+                created_at, updated_at, assigned_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                args.title.strip(), args.spec.strip(), args.accept.strip(), args.project,
+                agent["id"] if agent else None, status, created, created,
+                created if agent else None,
+            ),
+        )
+        task_id = cur.lastrowid
+        for dependency in dependencies:
+            conn.execute(
+                "INSERT INTO task_dependencies (task_id, depends_on_id) VALUES (?, ?)",
+                (task_id, dependency),
+            )
+        add_task_event(conn, task_id, None, "created", None, "new", args.title)
+        if agent:
+            blocked = incomplete_dependencies(conn, task_id)
+            if blocked:
+                labels = ", ".join(f"task-{row['depends_on_id']}" for row in blocked)
+                raise ValueError(f"cannot assign; incomplete dependencies: {labels}")
+            baseline = ack_counts(assignment_output).get(task_id, 0) if assignment_output is not None else 0
+            conn.execute(
+                "UPDATE tasks SET ack_baseline_count = ? WHERE id = ?", (baseline, task_id)
+            )
+            add_task_event(conn, task_id, agent["id"], "assigned", "new", "assigned")
+        conn.commit()
+    except (ValueError, argparse.ArgumentTypeError) as exc:
+        conn.rollback()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    print(f"Created task-{task_id} [{status}]" + (f" assigned to {agent['id']}" if agent else ""))
+    if args.send:
+        return 0 if deliver_task_assignment(task_id) else 1
+    return 0
+
+
+def cmd_assign_task(args) -> int:
+    try:
+        task_id = parse_task_id(args.id)
+    except argparse.ArgumentTypeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    conn = get_db()
+    try:
+        task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        agent = find_agent(conn, args.agent)
+        if not task:
+            print(f"Error: task-{task_id} does not exist.", file=sys.stderr)
+            return 1
+        if agent is None:
+            print(f"Error: unknown registered agent '{args.agent}'.", file=sys.stderr)
+            return 1
+        if task["status"] == "done":
+            print("Error: a completed task cannot be reassigned.", file=sys.stderr)
+            return 1
+        previous_agent = task["agent_id"]
+        if previous_agent == agent["id"] and task["status"] not in ("new", "failed"):
+            print(f"Error: task-{task_id} is already assigned to {agent['id']}.", file=sys.stderr)
+            return 1
+        if previous_agent and previous_agent != agent["id"] and not args.handoff.strip():
+            print("Error: reassigning an agent requires a non-empty --handoff summary.", file=sys.stderr)
+            return 1
+        blocked = incomplete_dependencies(conn, task_id)
+        if blocked:
+            labels = ", ".join(f"task-{row['depends_on_id']}" for row in blocked)
+            print(f"Error: cannot assign; incomplete dependencies: {labels}", file=sys.stderr)
+            return 1
+
+        assigned_at = iso(now())
+        baseline = task_ack_baseline(agent, task_id)
+        conn.execute("BEGIN IMMEDIATE")
+        updated = conn.execute(
+            """UPDATE tasks SET agent_id = ?, status = 'assigned', updated_at = ?, assigned_at = ?,
+               ack_at = NULL, completed_at = NULL, handoff_summary = ?, ack_baseline_count = ?
+               WHERE id = ? AND status = ? AND agent_id IS ?""",
+            (
+                agent["id"], assigned_at, assigned_at,
+                args.handoff.strip() or task["handoff_summary"], baseline, task_id,
+                task["status"], previous_agent,
+            ),
+        )
+        if updated.rowcount != 1:
+            conn.rollback()
+            print("Error: task changed concurrently; reload it and retry.", file=sys.stderr)
+            return 1
+        add_task_event(
+            conn, task_id, agent["id"], "reassigned" if previous_agent else "assigned",
+            task["status"], "assigned", args.handoff.strip(),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    print(f"Assigned task-{task_id} to {agent['id']}")
+    if args.send:
+        return 0 if deliver_task_assignment(task_id) else 1
+    return 0
+
+
+def cmd_set_task_status(args) -> int:
+    try:
+        task_id = parse_task_id(args.id)
+    except argparse.ArgumentTypeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    conn = get_db()
+    try:
+        task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not task:
+            print(f"Error: task-{task_id} does not exist.", file=sys.stderr)
+            return 1
+        if args.status not in TASK_TRANSITIONS.get(task["status"], set()):
+            print(
+                f"Error: invalid transition {task['status']} -> {args.status}; "
+                f"allowed: {', '.join(sorted(TASK_TRANSITIONS.get(task['status'], set()))) or 'none'}",
+                file=sys.stderr,
+            )
+            return 1
+        updated = iso(now())
+        conn.execute("BEGIN IMMEDIATE")
+        updated_row = conn.execute(
+            """UPDATE tasks SET status = ?, updated_at = ?,
+               completed_at = CASE WHEN ? = 'done' THEN ? ELSE completed_at END,
+               branch = COALESCE(?, branch), worktree = COALESCE(?, worktree),
+               handoff_summary = COALESCE(?, handoff_summary),
+               result_summary = COALESCE(?, result_summary)
+               WHERE id = ? AND status = ?""",
+            (
+                args.status, updated, args.status, updated, args.branch, args.worktree,
+                args.handoff, args.result, task_id, task["status"],
+            ),
+        )
+        if updated_row.rowcount != 1:
+            conn.rollback()
+            print("Error: task changed concurrently; reload it and retry.", file=sys.stderr)
+            return 1
+        add_task_event(
+            conn, task_id, task["agent_id"], "status", task["status"], args.status, args.note,
+        )
+        conn.commit()
+        print(f"task-{task_id}: {task['status']} -> {args.status}")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_list_tasks(args) -> int:
+    conn = get_db()
+    try:
+        clauses, params = [], []
+        if not args.all:
+            clauses.append("t.status NOT IN ('done', 'failed')")
+        if args.agent:
+            agent = find_agent(conn, args.agent)
+            if agent is None:
+                print(f"Error: unknown registered agent '{args.agent}'.", file=sys.stderr)
+                return 1
+            clauses.append("t.agent_id = ?")
+            params.append(agent["id"])
+        if args.project:
+            clauses.append("t.project = ?")
+            params.append(args.project)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        rows = conn.execute(
+            f"""SELECT t.*, a.target AS agent_target FROM tasks t
+                LEFT JOIN agents a ON a.id = t.agent_id{where}
+                ORDER BY t.updated_at DESC, t.id DESC""",
+            params,
+        ).fetchall()
+        if not rows:
+            print("No matching tasks.")
+            return 0
+        for row in rows:
+            blocked = incomplete_dependencies(conn, row["id"])
+            dependency_note = ""
+            if blocked:
+                dependency_note = " blocked-by=" + ",".join(
+                    f"task-{item['depends_on_id']}" for item in blocked
+                )
+            print(
+                f"task-{row['id']}  {row['status']:<11} agent={row['agent_id'] or '-'} "
+                f"project={row['project'] or '-'}{dependency_note}\n  {row['title']}"
+            )
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_show_task(args) -> int:
+    try:
+        task_id = parse_task_id(args.id)
+    except argparse.ArgumentTypeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    conn = get_db()
+    try:
+        task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not task:
+            print(f"Error: task-{task_id} does not exist.", file=sys.stderr)
+            return 1
+        print(f"task-{task_id}: {task['title']} [{task['status']}]")
+        print(f"Project: {task['project'] or '-'}  Agent: {task['agent_id'] or '-'}")
+        print(f"Spec: {task['spec']}")
+        print(f"Acceptance: {task['acceptance_criteria']}")
+        print(
+            f"Created: {task['created_at']}  Assigned: {task['assigned_at'] or '-'}  "
+            f"ACK: {task['ack_at'] or '-'}"
+        )
+        print(f"Branch: {task['branch'] or '-'}  Worktree: {task['worktree'] or '-'}")
+        print(f"Handoff: {task['handoff_summary'] or '-'}")
+        print(f"Result: {task['result_summary'] or '-'}")
+        dependencies = conn.execute(
+            "SELECT depends_on_id FROM task_dependencies WHERE task_id = ? ORDER BY depends_on_id",
+            (task_id,),
+        ).fetchall()
+        print("Dependencies: " + (", ".join(f"task-{row[0]}" for row in dependencies) or "-"))
+        messages = conn.execute(
+            "SELECT delivery_id, status, sent_at, error FROM messages WHERE task_id = ? ORDER BY id",
+            (task_id,),
+        ).fetchall()
+        for message in messages:
+            print(
+                f"Delivery {message['delivery_id']}: {message['status']} at {message['sent_at']}"
+                + (f" error={message['error']}" if message["error"] else "")
+            )
+        events = conn.execute(
+            "SELECT * FROM task_events WHERE task_id = ? ORDER BY id", (task_id,)
+        ).fetchall()
+        for event in events:
+            print(
+                f"Event {event['created_at']} {event['event_type']} "
+                f"{event['from_status'] or '-'}->{event['to_status'] or '-'} "
+                f"agent={event['agent_id'] or '-'}"
+                + (f" note={event['note']}" if event["note"] else "")
+            )
+        return 0
+    finally:
+        conn.close()
 
 
 def process_args(pid: int) -> str:
@@ -329,17 +1075,35 @@ def cmd_schedule(args) -> int:
     if not args.note.strip():
         print("Error: schedule note must not be empty.", file=sys.stderr)
         return 1
-    if not target_exists(target):
-        print(f"Error: target window '{target}' does not exist.", file=sys.stderr)
-        print("Hint: use $(tmux display-message -p '#{session_name}:#{window_index}') for self-scheduling", file=sys.stderr)
-        return 1
 
     conn = get_db()
+    agent = None
     try:
+        agent = find_agent(conn, target)
+        if agent is not None:
+            info, _acks, error = sync_agent(conn, agent)
+            if info is None:
+                conn.commit()
+                print(f"Error: registered agent {agent['id']} is unavailable: {error}", file=sys.stderr)
+                return 1
+            target = info["target"]
+        elif not target_exists(target):
+            print(f"Error: target window '{target}' does not exist.", file=sys.stderr)
+            print("Hint: use $(tmux display-message -p '#{session_name}:#{window_index}') for self-scheduling", file=sys.stderr)
+            return 1
+
+        conn.commit()  # close any sync_agent update before the scheduling transaction
         conn.execute("BEGIN IMMEDIATE")
-        stale = conn.execute(
-            "SELECT * FROM schedules WHERE target = ? AND status = 'pending'", (target,)
-        ).fetchall()
+        if agent is not None:
+            stale = conn.execute(
+                "SELECT * FROM schedules WHERE agent_id = ? AND status = 'pending'",
+                (agent["id"],),
+            ).fetchall()
+        else:
+            stale = conn.execute(
+                "SELECT * FROM schedules WHERE target = ? AND agent_id IS NULL AND status = 'pending'",
+                (target,),
+            ).fetchall()
         for row in stale:
             conn.execute(
                 "UPDATE schedules SET status = 'cancelled', pid = NULL, "
@@ -354,8 +1118,8 @@ def cmd_schedule(args) -> int:
         worker_token = uuid.uuid4().hex
         cur = conn.execute(
             "INSERT INTO schedules "
-            "(target, note, created_at, due_at, worker_token) VALUES (?, ?, ?, ?, ?)",
-            (target, args.note, iso(created), iso(due), worker_token),
+            "(target, note, created_at, due_at, worker_token, agent_id) VALUES (?, ?, ?, ?, ?, ?)",
+            (target, args.note, iso(created), iso(due), worker_token, agent["id"] if agent else None),
         )
         schedule_id = cur.lastrowid
         pid = spawn_sleeper(schedule_id, args.minutes * 60, worker_token)
@@ -486,8 +1250,9 @@ def cmd_fire(args) -> int:
     message = f"Time for orchestrator check! {claim['note']} (system state: python3 {SELF} snapshot)"
     conn = get_db()
     try:
-        result = send_message(conn, claim["target"], message, max_attempts=1)
-        if result.verified:
+        destination = claim["agent_id"] or claim["target"]
+        result = send_message(conn, destination, message, max_attempts=1)
+        if result.verified and not claim["agent_id"]:
             upsert_heartbeat(conn, claim["target"], "schedule-fire")
             conn.commit()
     finally:
@@ -543,10 +1308,17 @@ def cmd_cancel(args) -> int:
                 print("Error: target must not be empty.", file=sys.stderr)
                 conn.rollback()
                 return 2
-            rows = conn.execute(
-                "SELECT * FROM schedules WHERE target = ? AND status IN ('pending', 'firing', 'failed')",
-                (args.target,),
-            ).fetchall()
+            agent = find_agent(conn, args.target)
+            if agent is not None:
+                rows = conn.execute(
+                    "SELECT * FROM schedules WHERE agent_id = ? AND status IN ('pending', 'firing', 'failed')",
+                    (agent["id"],),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM schedules WHERE target = ? AND status IN ('pending', 'firing', 'failed')",
+                    (args.target,),
+                ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT * FROM schedules WHERE id = ? AND status IN ('pending', 'firing', 'failed')",
@@ -685,38 +1457,54 @@ def normalize(text: str) -> str:
     return " ".join(text.split())
 
 
-def verify_delivery(target: str, marker: str) -> Tuple[bool, str]:
-    """Confirm this exact attempt's marker, not that Claude acknowledged it."""
+def verify_delivery(target: str, marker: str) -> Tuple[bool, str, Optional[str]]:
+    """Confirm this exact attempt's marker and retain the observed baseline."""
     deadline = time.monotonic() + VERIFY_TIMEOUT_SECONDS
     last_error = "verification marker was not observed"
+    observed_output = None
     while True:
         result = tmux("capture-pane", "-t", target, "-p", "-J", "-S", "-200")
         if result.returncode == 0:
+            observed_output = result.stdout
             if normalize(marker) in normalize(result.stdout):
-                return True, ""
+                return True, "", observed_output
         else:
             last_error = result.stderr.strip() or "capture-pane failed"
         if time.monotonic() >= deadline:
             break
         time.sleep(VERIFY_INTERVAL_SECONDS)
-    return False, last_error
+    return False, last_error, observed_output
 
 
-def send_message(conn, target: str, body: str, max_attempts: int = 2) -> DeliveryResult:
+def send_message(
+    conn, target: str, body: str, max_attempts: int = 2,
+    task_id: Optional[int] = None, agent_id: Optional[str] = None,
+) -> DeliveryResult:
     delivery_id = uuid.uuid4().hex
-    if not target.strip() or not body.strip() or not target_exists(target):
-        error = "target or message is empty" if not target.strip() or not body.strip() else "target does not exist"
+    error = ""
+    if not target.strip() or not body.strip():
+        error = "target or message is empty"
+    else:
+        try:
+            target, resolved_agent_id = registered_destination(conn, target)
+            agent_id = agent_id or resolved_agent_id
+            if resolved_agent_id is None and not target_exists(target):
+                error = "target does not exist"
+        except ValueError as exc:
+            error = str(exc)
+    if error:
         result = DeliveryResult(delivery_id, "failed", 0, error, retryable=True)
         conn.execute(
             "INSERT INTO messages "
-            "(target, body, sent_at, attempts, delivered, delivery_id, status, error) "
-            "VALUES (?, ?, ?, 0, 0, ?, 'failed', ?)",
-            (target, body, iso(now()), delivery_id, error),
+            "(target, body, sent_at, attempts, delivered, delivery_id, status, error, agent_id, task_id) "
+            "VALUES (?, ?, ?, 0, 0, ?, 'failed', ?, ?, ?)",
+            (target, body, iso(now()), delivery_id, error, agent_id, task_id),
         )
         conn.commit()
         return result
 
     status, error, attempts, retryable = "unverified", "", 0, False
+    observed_output = None
     for attempts in range(1, max_attempts + 1):
         marker = f"[orchestrator-delivery: {delivery_id}-{attempts}]"
         payload = f"{body} {marker}"
@@ -733,7 +1521,7 @@ def send_message(conn, target: str, body: str, max_attempts: int = 2) -> Deliver
                 retryable = False
                 error = submitted.stderr.strip() or "Enter send-keys failed"
                 break
-            verified, error = verify_delivery(target, marker)
+            verified, error, observed_output = verify_delivery(target, marker)
             if verified:
                 status = "verified"
                 retryable = False
@@ -754,12 +1542,33 @@ def send_message(conn, target: str, body: str, max_attempts: int = 2) -> Deliver
     result = DeliveryResult(delivery_id, status, attempts, error, retryable)
     conn.execute(
         "INSERT INTO messages "
-        "(target, body, sent_at, attempts, delivered, delivery_id, status, error) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (target, body, iso(now()), attempts, 1 if result.verified else 0, delivery_id, status, error),
+        "(target, body, sent_at, attempts, delivered, delivery_id, status, error, agent_id, task_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            target, body, iso(now()), attempts, 1 if result.verified else 0,
+            delivery_id, status, error, agent_id, task_id,
+        ),
     )
+    if agent_id and observed_output is not None:
+        current_agent = conn.execute(
+            "SELECT output_hash, last_observed_output_at FROM agents WHERE id = ?", (agent_id,)
+        ).fetchone()
+        observed_at = iso(now())
+        fingerprint = agent_output_fingerprint(conn, agent_id, observed_output)
+        last_observed = current_agent["last_observed_output_at"]
+        if current_agent["output_hash"] and fingerprint != current_agent["output_hash"]:
+            last_observed = observed_at
+        conn.execute(
+            "UPDATE agents SET output_hash = ?, last_observed_output_at = ?, updated_at = ? WHERE id = ?",
+            (fingerprint, last_observed, observed_at, agent_id),
+        )
     if result.verified:
         upsert_heartbeat(conn, target, "message")
+        if agent_id:
+            conn.execute(
+                "UPDATE agents SET last_outbound_at = ?, updated_at = ? WHERE id = ?",
+                (iso(now()), iso(now()), agent_id),
+            )
     conn.commit()
     return result
 
@@ -786,11 +1595,22 @@ def cmd_heartbeat(args) -> int:
         return 1
     conn = get_db()
     try:
-        upsert_heartbeat(conn, args.target, args.source)
+        target = args.target
+        agent = find_agent(conn, target)
+        if agent is not None:
+            target, agent_id = registered_destination(conn, target)
+            conn.execute(
+                "UPDATE agents SET last_outbound_at = ?, updated_at = ? WHERE id = ?",
+                (iso(now()), iso(now()), agent_id),
+            )
+        upsert_heartbeat(conn, target, args.source)
         conn.commit()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     finally:
         conn.close()
-    print(f"Delivery activity recorded for {args.target} ({args.source})")
+    print(f"Delivery activity recorded for {target} ({args.source})")
     return 0
 
 
@@ -800,6 +1620,12 @@ def cmd_heartbeat(args) -> int:
 def cmd_health(_args) -> int:
     conn = get_db()
     try:
+        for agent in conn.execute("SELECT * FROM agents").fetchall():
+            sync_agent(conn, agent)
+            conn.commit()  # do not carry a write transaction into the next capture
+        registered = {
+            row["target"]: row for row in conn.execute("SELECT * FROM agents").fetchall()
+        }
         heartbeats = {row["target"]: row for row in conn.execute("SELECT * FROM heartbeats")}
         stale_after = timedelta(minutes=HEARTBEAT_STALE_MINUTES)
         result = tmux(
@@ -823,6 +1649,7 @@ def cmd_health(_args) -> int:
         print(f"Window health report - {iso(now())} (stale = no activity for >{HEARTBEAT_STALE_MINUTES} min)")
         print("=" * 70)
         problems = 0
+        seen_agents = set()
         for line in result.stdout.splitlines():
             if not line:
                 continue
@@ -836,24 +1663,40 @@ def cmd_health(_args) -> int:
             status = []
             if dead == "1":
                 status.append("DEAD (pane_dead)")
-            is_agent_window = name.lower().startswith("claude") or "agent" in name.lower()
-            if is_agent_window and command in SHELL_COMMANDS:
-                status.append(f"WARN agent window but running '{command}' (claude not started?)")
-            heartbeat_candidates = [
-                heartbeat
-                for heartbeat in (
-                    heartbeats.get(target.rsplit(".", 1)[0]),
-                    heartbeats.get(target),
+            agent = registered.get(target)
+            if agent is not None and agent["process_status"] == "missing":
+                agent = None  # a reused textual target is not the missing stable agent
+            if agent is not None:
+                seen_agents.add(agent["id"])
+                if agent["kind"] == "agent" and command in SHELL_COMMANDS:
+                    status.append(f"WARN agent window but running '{command}' (claude not started?)")
+                if agent["kind"] == "agent":
+                    evidence = [
+                        parse_timestamp(value) for value in
+                        (agent["last_observed_output_at"], agent["last_ack_at"]) if value
+                    ]
+                    latest_evidence = max(evidence, default=None)
+                    if latest_evidence is None:
+                        status.append("STALE (no observed output or ACK since registration baseline)")
+                    elif now() - latest_evidence > stale_after:
+                        age = int((now() - latest_evidence).total_seconds() // 60)
+                        status.append(f"STALE (no observed output or ACK for {age} min)")
+            else:
+                is_agent_window = name.lower().startswith("claude") or "agent" in name.lower()
+                if is_agent_window and command in SHELL_COMMANDS:
+                    status.append(f"WARN agent window but running '{command}' (claude not started?)")
+                heartbeat_candidates = [
+                    heartbeat for heartbeat in (
+                        heartbeats.get(target.rsplit(".", 1)[0]), heartbeats.get(target),
+                    ) if heartbeat
+                ]
+                hb = max(
+                    heartbeat_candidates,
+                    key=lambda heartbeat: parse_timestamp(heartbeat["last_seen"]),
+                    default=None,
                 )
-                if heartbeat
-            ]
-            hb = max(
-                heartbeat_candidates,
-                key=lambda heartbeat: parse_timestamp(heartbeat["last_seen"]),
-                default=None,
-            )
-            if idle > stale_after and (not hb or now() - parse_timestamp(hb["last_seen"]) > stale_after):
-                status.append(f"STALE (idle {int(idle.total_seconds() // 60)} min)")
+                if idle > stale_after and (not hb or now() - parse_timestamp(hb["last_seen"]) > stale_after):
+                    status.append(f"STALE (idle {int(idle.total_seconds() // 60)} min)")
 
             if status:
                 problems += 1
@@ -862,6 +1705,17 @@ def cmd_health(_args) -> int:
                     print(f"     {item}")
             else:
                 print(f"ok {target} [{name}] cmd={command}")
+            if agent is not None:
+                print(
+                    f"     {agent['id']} kind={agent['kind']} "
+                    f"outbound={agent['last_outbound_at'] or '-'} "
+                    f"output={agent['last_observed_output_at'] or '-'} ack={agent['last_ack_at'] or '-'}"
+                )
+
+        for agent in registered.values():
+            if agent["id"] not in seen_agents:
+                problems += 1
+                print(f"!! {agent['id']} target={agent['target']} MISSING")
 
         overdue = conn.execute(
             "SELECT COUNT(*) AS c FROM schedules WHERE "
@@ -1025,6 +1879,58 @@ def main() -> int:
     p.add_argument("source", nargs="?", default="manual")
     p.set_defaults(func=cmd_heartbeat)
 
+    p = sub.add_parser("register-agent", help="register stable tmux identity for an agent")
+    p.add_argument("target")
+    p.add_argument("--name")
+    p.add_argument("--role")
+    p.add_argument("--project")
+    p.add_argument("--kind", choices=("agent", "shell", "dev-server", "service"), default="agent")
+    p.set_defaults(func=cmd_register_agent)
+
+    p = sub.add_parser("list-agents", help="list registered agents and liveness evidence")
+    p.set_defaults(func=cmd_list_agents)
+
+    p = sub.add_parser("sync-agents", help="refresh stable targets, output activity, and ACKs")
+    p.add_argument("agent", nargs="?")
+    p.set_defaults(func=cmd_sync_agents)
+
+    p = sub.add_parser("create-task", help="create a persistent task")
+    p.add_argument("title")
+    p.add_argument("--spec", required=True)
+    p.add_argument("--accept", required=True, help="acceptance criteria")
+    p.add_argument("--project")
+    p.add_argument("--agent", help="registered agent ID or current target")
+    p.add_argument("--depends-on", action="append", default=[], metavar="TASK")
+    p.add_argument("--send", action="store_true", help="send the assignment after saving")
+    p.set_defaults(func=cmd_create_task)
+
+    p = sub.add_parser("assign-task", help="assign or hand off a task")
+    p.add_argument("id")
+    p.add_argument("agent")
+    p.add_argument("--handoff", default="")
+    p.add_argument("--send", action="store_true")
+    p.set_defaults(func=cmd_assign_task)
+
+    p = sub.add_parser("set-task-status", help="advance a task after ACK")
+    p.add_argument("id")
+    p.add_argument("status", choices=("in-progress", "review", "done", "failed"))
+    p.add_argument("--note", default="")
+    p.add_argument("--branch")
+    p.add_argument("--worktree")
+    p.add_argument("--handoff")
+    p.add_argument("--result")
+    p.set_defaults(func=cmd_set_task_status)
+
+    p = sub.add_parser("list-tasks", help="list active tasks and dependencies")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--agent")
+    p.add_argument("--project")
+    p.set_defaults(func=cmd_list_tasks)
+
+    p = sub.add_parser("show-task", help="show task details, deliveries, and events")
+    p.add_argument("id")
+    p.set_defaults(func=cmd_show_task)
+
     p = sub.add_parser("health", help="window and schedule health report")
     p.set_defaults(func=cmd_health)
 
@@ -1040,7 +1946,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return args.func(args)
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

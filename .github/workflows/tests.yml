@@ -26,6 +26,8 @@ jobs:
         run: python -m unittest discover -s tests -p test_scheduler.py -v
       - name: Run messaging unit tests
         run: python -m unittest discover -s tests -p test_messaging.py -v
+      - name: Run registry unit tests
+        run: python -m unittest discover -s tests -p test_registry.py -v
       - name: Run tmux utility unit tests
         run: python -m unittest discover -s tests -p test_tmux_utils.py -v
 

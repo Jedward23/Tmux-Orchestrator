@@ -361,7 +361,15 @@ class SchedulerTests(TemporaryDatabaseTestCase):
             self.assertEqual("keep me", row["note"])
             self.assertEqual(0, row["fire_attempts"])
             self.assertIsNotNone(orchestrator.parse_timestamp(row["due_at"]).utcoffset())
-            self.assertEqual(1, migrated.execute("PRAGMA user_version").fetchone()[0])
+            self.assertEqual(
+                orchestrator.SCHEMA_VERSION,
+                migrated.execute("PRAGMA user_version").fetchone()[0],
+            )
+            self.assertIsNone(row["agent_id"])
+            self.assertEqual(
+                0,
+                migrated.execute("SELECT COUNT(*) FROM agents").fetchone()[0],
+            )
         finally:
             migrated.close()
 
